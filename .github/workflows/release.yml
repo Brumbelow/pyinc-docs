@@ -1,0 +1,291 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  gates:
+    uses: ./.github/workflows/ci.yml
+
+  verify-and-build:
+    name: Verify signatures and build exact artifacts
+    needs: gates
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      EXPECTED_FINGERPRINT: 2B6DF408BD973740052925DC894C75E1B1D05EA2
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.14'
+
+      - name: Import release signing key
+        env:
+          GNUPGHOME: ${{ runner.temp }}/pyinc-docs-release-gnupg
+        shell: bash
+        run: |
+          install -d -m 700 "$GNUPGHOME"
+          gpg --batch --import .github/release-signing-key.asc
+          primary_count="$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "pub" { count++ } END { print count + 0 }')"
+          test "$primary_count" = 1
+          actual_fingerprint="$(gpg --batch --with-colons --fingerprint | awk -F: '$1 == "fpr" { print $10; exit }')"
+          test "$actual_fingerprint" = "$EXPECTED_FINGERPRINT"
+
+      - name: Verify tag and commit ancestry
+        env:
+          GNUPGHOME: ${{ runner.temp }}/pyinc-docs-release-gnupg
+        shell: bash
+        run: |
+          verify_expected_signature() {
+            kind="$1"
+            reference="$2"
+            status="$(git "verify-$kind" --raw "$reference" 2>&1)"
+            printf '%s\n' "$status"
+            signer="$(printf '%s\n' "$status" | awk -v expected="$EXPECTED_FINGERPRINT" '$2 == "VALIDSIG" && ($3 == expected || $NF == expected) { print expected; exit }')"
+            test "$signer" = "$EXPECTED_FINGERPRINT"
+          }
+
+          test "$(git cat-file -t "$GITHUB_REF_NAME")" = tag
+          test "$(git rev-parse "$GITHUB_REF_NAME^{commit}")" = "$GITHUB_SHA"
+          verify_expected_signature tag "$GITHUB_REF_NAME"
+
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          test "$(git rev-parse refs/remotes/origin/main)" = "$GITHUB_SHA"
+
+          git rev-list --reverse "$GITHUB_SHA" > "$RUNNER_TEMP/release-commits"
+          while IFS= read -r commit; do
+            verify_expected_signature commit "$commit"
+          done < "$RUNNER_TEMP/release-commits"
+
+      - name: Verify release metadata
+        shell: bash
+        run: |
+          version="$(python - <<'PY'
+          import pathlib
+          import tomllib
+
+          data = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          print(data["project"]["version"])
+          PY
+          )"
+          test "$GITHUB_REF_NAME" = "v$version"
+          test "$version" = "0.1.0"
+
+      - name: Build and check distributions
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          python -m twine check dist/*
+
+      - name: Validate exact wheel and sdist outside the checkout
+        shell: bash
+        run: |
+          wheel="$(realpath dist/*.whl)"
+          sdist="$(realpath dist/*.tar.gz)"
+          release_root="$RUNNER_TEMP/release-validation"
+          mkdir -p "$release_root/work"
+
+          python -m venv "$release_root/wheel-venv"
+          "$release_root/wheel-venv/bin/python" -m pip install --upgrade pip
+          "$release_root/wheel-venv/bin/python" -m pip install --no-cache-dir "$wheel"
+
+          cd "$release_root/work"
+          "$release_root/wheel-venv/bin/pyinc-docs" --version
+          "$release_root/wheel-venv/bin/pyinc-docs" build \
+            "$GITHUB_WORKSPACE/examples/tutorial/acme_widgets" \
+            -o "$release_root/tutorial-site" \
+            --state-dir "$release_root/tutorial-state" \
+            --title "Acme Widgets API"
+          "$release_root/wheel-venv/bin/pyinc-docs" build \
+            "$GITHUB_WORKSPACE/src/pyinc_docs" \
+            -o "$RUNNER_TEMP/pages-site" \
+            --state-dir "$release_root/self-state" \
+            --title "pyinc-docs API"
+          "$release_root/wheel-venv/bin/pyinc-docs" plan \
+            "$GITHUB_WORKSPACE/src/pyinc_docs" \
+            -o "$RUNNER_TEMP/pages-site" \
+            --state-dir "$release_root/self-state" \
+            --title "pyinc-docs API"
+          "$release_root/wheel-venv/bin/python" - <<'PY'
+          import importlib.resources
+          import pathlib
+          import pyinc_docs
+
+          package_path = pathlib.Path(pyinc_docs.__file__).resolve()
+          assert "site-packages" in package_path.parts, package_path
+          marker = importlib.resources.files("pyinc_docs").joinpath("py.typed")
+          assert marker.is_file(), marker
+          PY
+
+          python -m venv "$release_root/sdist-venv"
+          "$release_root/sdist-venv/bin/python" -m pip install --upgrade pip
+          "$release_root/sdist-venv/bin/python" -m pip install --no-cache-dir "$sdist"
+          "$release_root/sdist-venv/bin/pyinc-docs" --version
+
+          test -f "$release_root/tutorial-site/index.html"
+          test -f "$RUNNER_TEMP/pages-site/index.html"
+          test -f "$RUNNER_TEMP/pages-site/symbols.json"
+
+      - name: Generate artifact checksums
+        shell: bash
+        run: (cd dist && sha256sum --binary -- *) > SHA256SUMS
+
+      - name: Upload exact release artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-distributions
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload validated Pages site
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/pages-site
+
+  publish:
+    name: Publish verified artifacts to PyPI
+    needs: verify-and-build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/pyinc-docs/
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      - name: Download exact release artifacts
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: release-distributions
+          path: release-artifacts
+
+      - name: Publish through trusted publishing
+        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # v1.14.0
+        with:
+          packages-dir: release-artifacts/dist/
+          skip-existing: true
+
+  github-release:
+    name: Attach exact artifacts to GitHub Release
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download exact release artifacts
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: release-distributions
+          path: release-artifacts
+
+      - name: Verify local checksums
+        shell: bash
+        run: (cd release-artifacts/dist && sha256sum --check ../SHA256SUMS)
+
+      - name: Verify exact artifacts on PyPI
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          published=false
+          for attempt in {1..12}; do
+            if python - "$version" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+          from urllib.request import urlopen
+
+          version = sys.argv[1]
+          local = {
+              path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in Path("release-artifacts/dist").iterdir()
+              if path.is_file()
+          }
+          with urlopen(f"https://pypi.org/pypi/pyinc-docs/{version}/json", timeout=30) as response:
+              payload = json.load(response)
+          remote = {
+              item["filename"]: item["digests"]["sha256"]
+              for item in payload["urls"]
+              if item["packagetype"] in {"bdist_wheel", "sdist"}
+          }
+          if remote != local:
+              raise SystemExit(f"PyPI artifact mismatch: local={local!r}, remote={remote!r}")
+          PY
+            then
+              published=true
+              break
+            fi
+            echo "PyPI artifacts are not ready (attempt ${attempt}/12)"
+            sleep 10
+          done
+          test "$published" = true
+
+      - name: Create or repair GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          assets=(release-artifacts/dist/*.whl release-artifacts/dist/*.tar.gz release-artifacts/SHA256SUMS)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            while IFS= read -r existing; do
+              keep=false
+              for expected in "${assets[@]}"; do
+                if [[ "$(basename "$expected")" == "$existing" ]]; then
+                  keep=true
+                  break
+                fi
+              done
+              if [[ "$keep" == false ]]; then
+                gh release delete-asset "$GITHUB_REF_NAME" "$existing" --yes
+              fi
+            done < <(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              "${assets[@]}" \
+              --verify-tag \
+              --title "pyinc-docs ${GITHUB_REF_NAME#v}" \
+              --generate-notes
+          fi
+
+          downloaded="$RUNNER_TEMP/github-release-assets"
+          mkdir -p "$downloaded"
+          gh release download "$GITHUB_REF_NAME" --dir "$downloaded"
+          test "$(find "$downloaded" -mindepth 1 -maxdepth 1 -type f | wc -l)" = "${#assets[@]}"
+          for expected in "${assets[@]}"; do
+            test -f "$downloaded/$(basename "$expected")"
+          done
+          (cd "$downloaded" && sha256sum --check SHA256SUMS)
+
+  pages:
+    name: Deploy validated API site
+    needs: [verify-and-build, publish, github-release]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0
